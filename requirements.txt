@@ -1,0 +1,5 @@
+# 运行本程序不需要任何第三方依赖（tkinter 为标准库）。
+# 以下两个包只在打包或重新生成图标时才需要：
+
+PyInstaller>=6.0    # 打包：python build.py
+Pillow>=10.0        # 重新生成图标：python tools/make_icon.py；界面冒烟测试也需要
