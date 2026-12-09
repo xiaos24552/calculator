@@ -14,9 +14,15 @@ class CalcError(Exception):
 
 
 class ExpressionError(CalcError):
-    """算式不完整、括号不匹配或缺少运算符。"""
+    """算式格式有误：括号不匹配、缺少运算符等。"""
 
     default_message = "算式不完整或格式有误"
+
+
+class IncompleteExpressionError(ExpressionError):
+    """算式还没输入完整（例如结尾停在运算符上）。"""
+
+    default_message = "算式不完整"
 
 
 class NumberFormatError(CalcError):
@@ -29,3 +35,9 @@ class DivisionByZeroError(CalcError):
     """除数为零。"""
 
     default_message = "除数不能为零"
+
+
+class UnsupportedSymbolError(CalcError):
+    """算式中出现了允许输入、但功能尚未开发的符号（如逗号、感叹号）。"""
+
+    default_message = "该符号的功能尚未开发"

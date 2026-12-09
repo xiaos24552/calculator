@@ -2,9 +2,18 @@
 
 本模块只负责显示与输入事件转发：
   * 把键盘、鼠标、粘贴的输入交给 calc_core.CalculatorSession；
-  * 把会话状态渲染到输入框、结果栏与历史记录。
+  * 把可编辑文档与自动计算结果用数学排版（ui.mathview）画到显示区。
 
 这里不包含任何求值或算式编辑规则，更换界面不会影响计算模块。
+
+显示区只有两行：
+  * 输入行：可直接输入分数、幂、对数、根号的可编辑算式；
+  * 结果行：自动计算并化简后的结果（有理数或符号表达式）。
+
+布局约束：
+  * 主窗口尺寸固定，键盘区由按钮自身尺寸决定；
+  * 两行都是固定尺寸的画布，排版放不下时自动缩小字号，不会撑大窗口；
+  * 历史记录是贴在主窗口右侧的独立窗口，打开或关闭都不影响主窗口与键盘区。
 """
 
 from __future__ import annotations
@@ -12,10 +21,12 @@ from __future__ import annotations
 import os
 import sys
 import tkinter as tk
-from fractions import Fraction
+from tkinter import font as tkfont
 
-from calc_core import CalculatorSession, decimal_info, format_exact
+from calc_core import CalculatorSession, Number, decimal_info
 from calc_core.tokenizer import ALLOWED_CHARS, CHAR_ALIASES
+
+from .mathview import EditorView, MathView, TextBox, build_box, result_box
 
 # ---------------------------------------------------------------- 外观常量
 
@@ -31,26 +42,48 @@ FUNCTION_BG, FUNCTION_HOVER, FUNCTION_ACTIVE = "#F6F6F6", "#ECECEC", "#E0E0E0"
 ACCENT, ACCENT_HOVER, ACCENT_ACTIVE = "#0067C0", "#005BA8", "#004E92"
 HISTORY_HOVER = "#F0F6FC"
 
-FONT_TITLE = ("Segoe UI", 13, "bold")
-FONT_DISPLAY = ("Segoe UI", 26)
-FONT_RESULT = ("Segoe UI", 15)
-FONT_APPROX = ("Segoe UI", 11)
-FONT_BUTTON = ("Segoe UI", 14)
-FONT_HISTORY = ("Segoe UI", 11)
+FONT_FAMILY = "Segoe UI"
+FONT_TITLE = (FONT_FAMILY, 13, "bold")
+FONT_APPROX = (FONT_FAMILY, 11)
+FONT_BUTTON = (FONT_FAMILY, 13)
+FONT_HISTORY = (FONT_FAMILY, 11)
 
-#: 键盘区布局：(文字, 动作, 样式, 占用列数)
+#: 输入行与结果行的排版字号，以及画布高度（以行高为单位，已含上下标预留空间）
+INPUT_SIZE = 18
+RESULT_SIZE = 18
+INPUT_HEIGHT_LINES = 4.6
+RESULT_HEIGHT_LINES = 3.2
+
+#: 历史面板与主窗口的间距，以及面板宽度（按字符宽度换算）
+PANEL_GAP = 8
+PANEL_CHARS = 26
+#: 键盘区每列最小宽度、每行最小高度（按按钮字体换算，单位为字符宽度/行高）
+KEYPAD_MIN_COLUMNS = 7
+KEYPAD_MIN_ROWS = 2.2
+
+#: 键盘区布局：7 行 5 列，(文字, 动作, 样式, 占用列数)
 KEYPAD = [
-    [("CE", "clear_entry", "function", 1), ("C", "clear", "function", 1),
-     ("⌫", "backspace", "function", 1), ("÷", "insert:÷", "operator", 1)],
-    [("7", "insert:7", "number", 1), ("8", "insert:8", "number", 1),
-     ("9", "insert:9", "number", 1), ("×", "insert:×", "operator", 1)],
-    [("4", "insert:4", "number", 1), ("5", "insert:5", "number", 1),
-     ("6", "insert:6", "number", 1), ("−", "insert:−", "operator", 1)],
-    [("1", "insert:1", "number", 1), ("2", "insert:2", "number", 1),
-     ("3", "insert:3", "number", 1), ("+", "insert:+", "operator", 1)],
-    [("(", "insert:(", "number", 1), (")", "insert:)", "number", 1),
-     ("±", "toggle_sign", "number", 1), (".", "insert:.", "number", 1)],
-    [("0", "insert:0", "number", 2), ("=", "evaluate", "accent", 2)],
+    [("C", "clear", "function", 1), ("回车", "evaluate", "function", 1),
+     ("←", "left", "function", 1), ("→", "right", "function", 1),
+     ("删除", "backspace", "function", 1)],
+    [("log_a b", "log", "function", 1), ("a^b", "power", "function", 1),
+     ("√", "sqrt", "function", 1), ("分数", "fraction", "function", 1),
+     ("÷", "insert:÷", "operator", 1)],
+    [("π", "insert:π", "number", 1), ("7", "insert:7", "number", 1),
+     ("8", "insert:8", "number", 1), ("9", "insert:9", "number", 1),
+     ("×", "insert:×", "operator", 1)],
+    [("e", "insert:e", "number", 1), ("4", "insert:4", "number", 1),
+     ("5", "insert:5", "number", 1), ("6", "insert:6", "number", 1),
+     ("−", "insert:−", "operator", 1)],
+    [("i", "insert:i", "number", 1), ("1", "insert:1", "number", 1),
+     ("2", "insert:2", "number", 1), ("3", "insert:3", "number", 1),
+     ("+", "insert:+", "operator", 1)],
+    [("（", "insert:(", "number", 1), ("）", "insert:)", "number", 1),
+     ("0", "insert:0", "number", 1), (".", "insert:.", "number", 1),
+     ("=", "evaluate", "accent", 1)],
+    [("log2", "log2", "function", 1), ("ln", "ln", "function", 1),
+     ("sin", "call:sin", "function", 1), ("cos", "call:cos", "function", 1),
+     ("tan", "call:tan", "function", 1)],
 ]
 
 _STYLES = {
@@ -58,6 +91,22 @@ _STYLES = {
     "operator": (FUNCTION_BG, FUNCTION_HOVER, FUNCTION_ACTIVE, TEXT),
     "function": (FUNCTION_BG, FUNCTION_HOVER, FUNCTION_ACTIVE, TEXT),
     "accent": (ACCENT, ACCENT_HOVER, ACCENT_ACTIVE, "#FFFFFF"),
+}
+
+#: 按键名（keysym）-> 编辑动作。方向键在分子、分母、底数、指数之间移动光标。
+KEY_ACTIONS = {
+    "Left": "left",
+    "Right": "right",
+    "Up": "up",
+    "Down": "down",
+    "Home": "home",
+    "End": "end",
+    "BackSpace": "backspace",
+    "Delete": "delete",
+    "Escape": "clear",
+    "Return": "evaluate",
+    "KP_Enter": "evaluate",
+    "underscore": "fraction",  # 下划线键与分数键等效
 }
 
 #: 按键名（keysym）-> 算式字符。输入法或键盘布局可能改变 event.char，
@@ -81,7 +130,8 @@ for _digit in range(10):
     KEYSYM_ALIASES[f"KP_{_digit}"] = str(_digit)
 
 _CONTROL_MASK = 0x0004  # Ctrl
-_ALT_MASK = 0x0008  # Alt
+# 注意：部分输入法/键盘布局会让每个按键都带上 Alt 状态位，
+# 因此按键处理不能依赖 Alt 位判断组合键。
 
 
 def _resource_path(relative: str) -> str:
@@ -133,10 +183,26 @@ class CalculatorApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.session = CalculatorSession()
-        self._history_visible = False
+        self._fonts: dict[tuple[int, str], tkfont.Font] = {}
+        self.history_panel: HistoryPanel | None = None
+        self._last_root_pos: tuple[int, int] | None = None
         self._build()
-        self._refresh_history()
         self._render()
+
+    # ---------------------------------------------------------------- 字体
+
+    def font(self, size: int, weight: str = "normal") -> tkfont.Font:
+        """按字号取字体对象（带缓存），用于换算与 DPI 相关的尺寸。"""
+        key = (size, weight)
+        if key not in self._fonts:
+            self._fonts[key] = tkfont.Font(
+                root=self.root, family=FONT_FAMILY, size=size, weight=weight
+            )
+        return self._fonts[key]
+
+    def _canvas_height(self, size: int, lines: float) -> int:
+        """按字号换算画布高度（随 DPI 缩放）。"""
+        return int(self.font(size).metrics("linespace") * lines)
 
     # ---------------------------------------------------------------- 界面搭建
 
@@ -144,14 +210,17 @@ class CalculatorApp:
         root = self.root
         root.title("计算器")
         root.configure(bg=BG)
-        root.minsize(340, 520)
+        root.resizable(False, False)  # 键盘区尺寸固定，任何操作都不会改变它
         try:
             root.iconbitmap(_resource_path(os.path.join("assets", "calculator.ico")))
         except Exception:
             pass
 
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(2, weight=1)
+
         header = tk.Frame(root, bg=BG)
-        header.pack(fill="x", padx=14, pady=(12, 4))
+        header.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
         tk.Label(
             header, text="标准", bg=BG, fg=TEXT, font=FONT_TITLE, anchor="w"
         ).pack(side="left")
@@ -163,48 +232,63 @@ class CalculatorApp:
         )
         self.history_button.pack(side="right")
 
+        # 显示区：自身请求宽度很小，窗口宽度完全由键盘区决定
         display = tk.Frame(
             root, bg=DISPLAY_BG, highlightthickness=1, highlightbackground=BORDER
         )
-        display.pack(fill="x", padx=12, pady=4)
-        self.entry = tk.Entry(
-            display, font=FONT_DISPLAY, justify="right", bd=0, relief="flat",
-            bg=DISPLAY_BG, fg=TEXT, insertbackground=TEXT, highlightthickness=0,
-        )
-        self.entry.pack(fill="x", padx=12, pady=(14, 0))
+        display.grid(row=1, column=0, sticky="ew", padx=12, pady=4)
 
-        result_row = tk.Frame(display, bg=DISPLAY_BG)
-        result_row.pack(fill="x", padx=12, pady=(2, 12))
-        self.approx_label = tk.Label(
-            result_row, text="", bg=DISPLAY_BG, fg=SUBTLE_TEXT, font=FONT_APPROX,
-            anchor="e",
+        # 第一行：输入行，可直接输入分数、幂、对数、根号
+        self.input_canvas = tk.Canvas(
+            display, bg=DISPLAY_BG, bd=0, highlightthickness=0, width=8,
+            height=self._canvas_height(INPUT_SIZE, INPUT_HEIGHT_LINES),
+            takefocus=True,
         )
-        self.approx_label.pack(side="right", padx=(8, 0))
-        self.result_label = tk.Label(
-            result_row, text="", bg=DISPLAY_BG, fg=TEXT, font=FONT_RESULT, anchor="e"
-        )
-        self.result_label.pack(side="right")
+        self.input_canvas.pack(fill="x", padx=12, pady=(12, 2))
+        self.input_canvas.bind("<Configure>", lambda _e: self._draw_input())
+        self.input_canvas.bind("<Button-1>", self._on_input_click)
+        self.input_view = EditorView(self.input_canvas, FONT_FAMILY, INPUT_SIZE)
 
-        body = tk.Frame(root, bg=BG)
-        body.pack(fill="both", expand=True, padx=8, pady=(4, 10))
-        self.pad = tk.Frame(body, bg=BG)
-        self.pad.pack(side="left", fill="both", expand=True)
+        # 键盘输入的落点：藏在输入行画布后面的输入框。
+        # 输入法只对文本框生效，焦点停在画布上时按键会被输入法吞掉，
+        # 所以键盘事件统一由这个输入框接收，再转成文档操作。
+        self.sink = tk.Entry(
+            display, width=1, bd=0, relief="flat", bg=DISPLAY_BG, fg=DISPLAY_BG,
+            highlightthickness=0, insertwidth=0,
+        )
+        self.sink.place(x=0, y=0, width=8, height=8)
+        self.sink.lower(self.input_canvas)  # 藏在画布后面，不遮挡任何内容
+
+        # 第二行：结果行，自动计算并化简后的结果
+        self.result_canvas = tk.Canvas(
+            display, bg=DISPLAY_BG, bd=0, highlightthickness=0, width=8,
+            height=self._canvas_height(RESULT_SIZE, RESULT_HEIGHT_LINES),
+        )
+        self.result_canvas.pack(fill="x", padx=12, pady=(2, 12))
+        self.result_canvas.bind("<Configure>", lambda _e: self._draw_result())
+        self.result_view = MathView(self.result_canvas, FONT_FAMILY, RESULT_SIZE)
+
+        self.pad = tk.Frame(root, bg=BG)
+        self.pad.grid(row=2, column=0, sticky="nsew", padx=8, pady=(4, 10))
         self._build_keypad()
-
-        self.history_frame = tk.Frame(
-            body, bg=DISPLAY_BG, width=230, highlightthickness=1,
-            highlightbackground=BORDER,
-        )
-        self.history_frame.pack_propagate(False)
-        self._build_history()
-
         self._bind_events()
 
     def _build_keypad(self) -> None:
-        for column in range(4):
-            self.pad.grid_columnconfigure(column, weight=1, uniform="key")
+        # 键盘区决定主窗口尺寸：按按钮字体换算出每列、每行的最小尺寸，
+        # 窗口大小因此固定，不随任何操作变化。
+        button_font = self.font(FONT_BUTTON[1])
+        min_width = int(button_font.measure("0") * KEYPAD_MIN_COLUMNS)
+        min_height = int(button_font.metrics("linespace") * KEYPAD_MIN_ROWS)
+        columns = max(sum(span for _text, _action, _kind, span in row) for row in KEYPAD)
+
+        for column in range(columns):
+            self.pad.grid_columnconfigure(
+                column, weight=1, uniform="key", minsize=min_width
+            )
         for row in range(len(KEYPAD)):
-            self.pad.grid_rowconfigure(row, weight=1, uniform="key")
+            self.pad.grid_rowconfigure(
+                row, weight=1, uniform="key", minsize=min_height
+            )
 
         for row, buttons in enumerate(KEYPAD):
             column = 0
@@ -226,234 +310,297 @@ class CalculatorApp:
         button.bind("<Enter>", lambda _e, b=button, c=hover: b.configure(bg=c))
         button.bind("<Leave>", lambda _e, b=button, c=bg: b.configure(bg=c))
 
-    def _build_history(self) -> None:
-        frame = self.history_frame
-        top = tk.Frame(frame, bg=DISPLAY_BG)
-        top.pack(fill="x", padx=10, pady=(10, 6))
-        tk.Label(
-            top, text="历史记录", bg=DISPLAY_BG, fg=TEXT, font=FONT_APPROX, anchor="w"
-        ).pack(side="left")
-        tk.Button(
-            top, text="清空", font=FONT_APPROX, bd=0, relief="flat", bg=DISPLAY_BG,
-            fg=SUBTLE_TEXT, activebackground=DISPLAY_BG, activeforeground=TEXT,
-            highlightthickness=0, takefocus=False, cursor="hand2",
-            command=self._on_clear_history,
-        ).pack(side="right")
-
-        list_frame = tk.Frame(frame, bg=DISPLAY_BG)
-        list_frame.pack(fill="both", expand=True, padx=(10, 0), pady=(0, 10))
-        self.history_canvas = tk.Canvas(
-            list_frame, bg=DISPLAY_BG, bd=0, highlightthickness=0,
-        )
-        self.history_canvas.pack(side="left", fill="both", expand=True)
-        scrollbar = tk.Scrollbar(
-            list_frame, orient="vertical", command=self.history_canvas.yview,
-            bd=0, relief="flat", highlightthickness=0, width=10,
-        )
-        scrollbar.pack(side="right", fill="y")
-        self.history_canvas.configure(yscrollcommand=scrollbar.set)
-
-        self.history_items = tk.Frame(self.history_canvas, bg=DISPLAY_BG)
-        self._history_window = self.history_canvas.create_window(
-            (0, 0), window=self.history_items, anchor="nw"
-        )
-        self.history_items.bind(
-            "<Configure>",
-            lambda _e: self.history_canvas.configure(
-                scrollregion=self.history_canvas.bbox("all")
-            ),
-        )
-        self.history_canvas.bind(
-            "<Configure>",
-            lambda event: self.history_canvas.itemconfigure(
-                self._history_window, width=event.width
-            ),
-        )
-        self.history_canvas.bind("<MouseWheel>", self._on_history_wheel)
-
     def _bind_events(self) -> None:
-        entry = self.entry
-        entry.bind("<KeyPress>", self._on_key_press)
-        entry.bind("<KeyRelease>", self._on_key_release)
-        entry.bind("<<Paste>>", self._on_paste)
-        entry.bind("<ButtonRelease>", self._on_pointer)
-        entry.focus_set()
-
-        self.root.bind("<Return>", self._on_return)
-        self.root.bind("<KP_Enter>", self._on_return)
-        self.root.bind("<Escape>", self._on_escape)
+        self.sink.bind("<KeyPress>", self._on_key_press)
+        self.sink.bind("<<Paste>>", self._on_paste)
+        self.root.bind("<Configure>", self._on_root_configure)
+        self.sink.focus_set()
 
     # ---------------------------------------------------------------- 事件处理
 
     def _on_key_press(self, event):
-        if event.state & (_CONTROL_MASK | _ALT_MASK):
-            return None  # 复制、粘贴、全选等交给系统默认行为
+        keysym = event.keysym
+        if keysym in ("Tab", "ISO_Left_Tab"):
+            return "break"  # 不让焦点离开键盘输入框
+        # Ctrl+V 交给输入框自己的粘贴处理（下面的 <<Paste>> 绑定）
+        if keysym in ("v", "V") and event.state & _CONTROL_MASK:
+            return None
+        action = KEY_ACTIONS.get(keysym)
+        if action is not None:
+            self._perform(action)
+            return "break"
         char = event.char
         if char and (char in ALLOWED_CHARS or char in CHAR_ALIASES):
             text = char
         else:
-            text = KEYSYM_ALIASES.get(event.keysym)  # 字符被输入法改写时按按键名兜底
-        if text is not None:
-            self._sync_from_widget()
-            self.session.insert(text)
-            self._render()
+            text = KEYSYM_ALIASES.get(keysym)  # 字符被输入法改写时按按键名兜底
+        if text is None and char and char.isprintable():
+            text = char  # 不拦截、不改写：原样进入算式，由自动计算给出提示
+        if text is None:
             return "break"
-        if char and char.isprintable() and char not in (" ", "\t"):
-            return "break"  # 屏蔽字母等无效输入
-        return None
-
-    def _on_key_release(self, _event):
-        # 等默认编辑行为（退格、方向键等）生效后再同步
-        self.root.after_idle(self._sync_from_widget)
-        return None
-
-    def _on_pointer(self, _event):
-        self.root.after_idle(self._sync_from_widget)
-        return None
+        self.session.insert_text(text)
+        self._render()
+        return "break"
 
     def _on_paste(self, _event):
         try:
             text = self.root.clipboard_get()
         except tk.TclError:
             return "break"
-        self._sync_from_widget()
-        self.session.insert(text)  # 会话内部会清洗非法字符
+        self.session.insert_text(text)  # 会话内部只做全角/别名归一化，不删字符
+        self.sink.delete(0, "end")
         self._render()
         return "break"
 
-    def _on_return(self, _event):
-        self._evaluate()
-        return "break"
-
-    def _on_escape(self, _event):
-        self._sync_from_widget()
-        self.session.clear()
-        self._render()
-        return "break"
+    def _on_input_click(self, event) -> None:
+        """点击输入行：把光标放到离点击位置最近的位置。"""
+        hit = self.input_view.hit_test(event.x, event.y)
+        if hit is not None:
+            row, index = hit
+            self.session.set_cursor(row, index)
+            self._draw_input()
+        self.sink.focus_set()
 
     def _on_action(self, action: str) -> None:
-        self._sync_from_widget()
         if action.startswith("insert:"):
-            self.session.insert(action.split(":", 1)[1])
-        elif action == "backspace":
-            self.session.backspace()
-        elif action == "clear":
-            self.session.clear()
-        elif action == "clear_entry":
-            self.session.clear_entry()
-        elif action == "toggle_sign":
-            self.session.toggle_sign()
+            self.session.insert_text(action.split(":", 1)[1])
+            self._render()
+            return
+        if action.startswith("call:"):
+            self.session.insert_call(action.split(":", 1)[1])
+            self._render()
+            return
+        self._perform(action)
+
+    def _perform(self, action: str) -> None:
+        session = self.session
+        if action == "fraction":
+            session.insert_fraction()
+        elif action == "power":
+            session.insert_power()
+        elif action == "sqrt":
+            session.insert_sqrt()
+        elif action == "log":
+            session.insert_log()
+        elif action == "log2":
+            session.insert_log2()
+        elif action == "ln":
+            session.insert_call("ln")
         elif action == "evaluate":
-            self.session.evaluate()
+            session.evaluate()
             self._refresh_history()
+        elif action in ("left", "right", "up", "down", "home", "end"):
+            session.move(action)
+        elif action == "backspace":
+            session.backspace()
+        elif action == "delete":
+            session.delete_forward()
+        elif action == "clear":
+            session.clear()
+        elif action == "clear_entry":
+            session.clear_entry()
+        elif action == "toggle_sign":
+            session.toggle_sign()
         self._render()
 
-    def _evaluate(self) -> None:
-        self._sync_from_widget()
-        self.session.evaluate()
-        self._refresh_history()
-        self._render()
+    # ---------------------------------------------------------------- 历史记录
+
+    def _toggle_history(self) -> None:
+        if self.history_panel is None:
+            self.history_panel = HistoryPanel(self)
+            self.history_panel.show()
+        elif self.history_panel.visible:
+            self.history_panel.hide()
+        else:
+            self.history_panel.show()
+        self.sink.focus_set()
+
+    def _refresh_history(self) -> None:
+        if self.history_panel is not None:
+            self.history_panel.refresh()
 
     def _on_history_click(self, index: int) -> None:
-        """点击某条历史记录：把算式放回输入框继续编辑。"""
+        """点击某条历史记录：把算式还原成文档继续编辑。"""
         self.session.load_history(index)
         self._render()
-
-    def _on_history_wheel(self, event) -> None:
-        self.history_canvas.yview_scroll(-int(event.delta / 120), "units")
 
     def _on_clear_history(self) -> None:
         self.session.clear_history()
         self._refresh_history()
-        self.entry.focus_set()
+        self.sink.focus_set()
 
-    def _toggle_history(self) -> None:
-        if self._history_visible:
-            self.history_frame.pack_forget()
-        else:
-            self.history_frame.pack(side="right", fill="y", padx=(6, 0))
-            self._refresh_history()
-        self._history_visible = not self._history_visible
-        self.entry.focus_set()
+    def _on_root_configure(self, _event=None) -> None:
+        """主窗口移动时，让历史面板跟随在右侧。"""
+        if self.history_panel is None or not self.history_panel.visible:
+            return
+        position = (self.root.winfo_rootx(), self.root.winfo_rooty())
+        if position != self._last_root_pos:
+            self._last_root_pos = position
+            self.history_panel.place()
 
     # ---------------------------------------------------------------- 渲染
 
-    def _sync_from_widget(self) -> None:
-        """把输入框的实际内容、光标与选区同步给会话。"""
-        text = self.entry.get()
-        caret = self.entry.index("insert")
-        try:
-            selection = (self.entry.index("sel.first"), self.entry.index("sel.last"))
-        except tk.TclError:
-            selection = (caret, caret)
-        self.session.sync(text, caret, selection)
-        if self.session.expression != text:
-            self._render()  # 输入框里有非法字符时，用清洗后的内容重写
-        else:
-            self._update_labels()
-
     def _render(self) -> None:
-        expression = self.session.expression
-        if self.entry.get() != expression:
-            self.entry.delete(0, "end")
-            self.entry.insert(0, expression)
-        self.entry.icursor(self.session.caret)
-        lo, hi = self.session.selection
-        if lo != hi:
-            self.entry.selection_range(lo, hi)
-        else:
-            self.entry.selection_clear()
-        self._update_labels()
-        self.entry.focus_set()
+        self.sink.delete(0, "end")  # 清掉输入框里可能残留的输入法组合串
+        self._draw_all()
+        self.root.after_idle(self._draw_all)  # 布局完成后按实际宽度重画
+        self.sink.focus_set()
 
-    def _update_labels(self) -> None:
-        if self.session.error:
-            self.result_label.configure(text=self.session.error, fg=ERROR_TEXT)
-            self.approx_label.configure(text="")
+    def _draw_all(self) -> None:
+        self._draw_input()
+        self._draw_result()
+
+    def _draw_input(self) -> None:
+        """输入行：把可编辑文档画成分式、幂、对数、根号结构，并画出光标。"""
+        self.input_view.render(self.session.document)
+
+    def _draw_result(self) -> None:
+        """结果行：有理数显示为最简分数，符号表达式按原结构显示。"""
+        session = self.session
+        if session.error:
+            self.result_view.render(TextBox(session.error, color=ERROR_TEXT))
             return
-
-        value = self._preview_value()
-        if value is None:
-            self.result_label.configure(text="", fg=TEXT)
-            self.approx_label.configure(text="")
+        result = session.result
+        if result is None:
+            self.result_view.render(None)
             return
+        if isinstance(result, Number):
+            info = decimal_info(result.value)
+            approx = None
+            if info is not None:
+                text, exact = info
+                approx = text if exact else "≈ " + text
+            self.result_view.render(result_box(result.value, approx, SUBTLE_TEXT))
+            return
+        self.result_view.render(build_box(result))
 
-        self.result_label.configure(text="= " + format_exact(value), fg=TEXT)
-        info = decimal_info(value)
-        if info is None:
-            self.approx_label.configure(text="")
-        else:
-            text, exact = info
-            self.approx_label.configure(text=text if exact else "≈ " + text)
 
-    def _preview_value(self) -> Fraction | None:
-        """只有算式里出现运算符或括号时才显示即时结果，避免单个数字下方重复显示。"""
-        expression = self.session.expression
-        if not any(ch in "+−×÷(" for ch in expression[1:]):
-            return None
-        return self.session.preview()
+class HistoryPanel:
+    """历史记录面板：独立窗口，贴在主窗口右侧。
 
-    def _refresh_history(self) -> None:
-        for child in self.history_items.winfo_children():
+    打开或关闭都不会改变主窗口尺寸与键盘区布局。
+    """
+
+    def __init__(self, app: CalculatorApp) -> None:
+        self.app = app
+        self.window = tk.Toplevel(app.root)
+        self.window.title("历史记录")
+        self.window.configure(bg=DISPLAY_BG)
+        self.window.transient(app.root)  # 跟随主窗口，不单独占用任务栏
+        self.window.protocol("WM_DELETE_WINDOW", self.hide)
+        self._build()
+
+    @property
+    def visible(self) -> bool:
+        return self.window.state() != "withdrawn"
+
+    def show(self) -> None:
+        self.window.deiconify()
+        self.refresh()
+        self.place()
+        self.window.after_idle(self.place)  # 面板完成映射后再按实际边框偏移定位一次
+        self.window.lift()
+
+    def hide(self) -> None:
+        self.window.withdraw()
+
+    def place(self) -> None:
+        """把面板贴到主窗口旁边：优先右侧，放不下则放左侧，始终不遮挡主窗口。"""
+        root = self.app.root
+        char_width = self.app.font(FONT_HISTORY[1]).measure("0")
+        width = int(char_width * PANEL_CHARS) + 44
+        height = root.winfo_height()
+        main_x, main_y = root.winfo_rootx(), root.winfo_rooty()  # 主窗口客户区左上角
+        main_width = root.winfo_width()
+        screen_width = root.winfo_screenwidth()
+
+        target_x = main_x + main_width + PANEL_GAP
+        if target_x + width > screen_width:  # 右侧放不下：改放左侧
+            left = main_x - PANEL_GAP - width
+            target_x = left if left >= 0 else max(0, screen_width - width)
+        target_y = main_y
+
+        # geometry 的 +X+Y 定位的是窗口边框：先按目标设置，再按实际客户区位置修正一次
+        self.window.geometry(f"{width}x{height}+{int(target_x)}+{int(target_y)}")
+        self.window.update_idletasks()
+        if not self.window.winfo_viewable():
+            return  # 尚未映射，等 after_idle 的再次定位
+        error_x = target_x - self.window.winfo_rootx()
+        error_y = target_y - self.window.winfo_rooty()
+        if error_x or error_y:
+            self.window.geometry(
+                f"+{int(target_x + error_x)}+{int(target_y + error_y)}"
+            )
+            self.window.update_idletasks()
+
+    def refresh(self) -> None:
+        for child in self.items.winfo_children():
             child.destroy()
 
-        if not self.session.history:
+        history = self.app.session.history
+        if not history:
             tk.Label(
-                self.history_items, text="暂无历史记录", bg=DISPLAY_BG,
-                fg=SUBTLE_TEXT, font=FONT_HISTORY, anchor="e", padx=8, pady=6,
+                self.items, text="暂无历史记录", bg=DISPLAY_BG, fg=SUBTLE_TEXT,
+                font=FONT_HISTORY, anchor="e", padx=8, pady=6,
             ).pack(fill="x")
             return
 
-        for index, entry in enumerate(self.session.history):
+        for index, entry in enumerate(history):
             label = tk.Label(
-                self.history_items, text=f"{entry.expression} = {entry.result}",
+                self.items, text=f"{entry.expression} = {entry.result}",
                 bg=DISPLAY_BG, fg=TEXT, font=FONT_HISTORY, anchor="e",
                 justify="right", padx=8, pady=6, cursor="hand2",
             )
             label.pack(fill="x")
-            label.bind("<Button-1>", lambda _e, i=index: self._on_history_click(i))
+            label.bind("<Button-1>", lambda _e, i=index: self.app._on_history_click(i))
             label.bind("<Enter>", lambda _e, l=label: l.configure(bg=HISTORY_HOVER))
             label.bind("<Leave>", lambda _e, l=label: l.configure(bg=DISPLAY_BG))
+
+    def _build(self) -> None:
+        window = self.window
+        top = tk.Frame(window, bg=DISPLAY_BG)
+        top.pack(fill="x", padx=10, pady=(10, 6))
+        tk.Label(
+            top, text="历史记录", bg=DISPLAY_BG, fg=TEXT, font=FONT_HISTORY, anchor="w"
+        ).pack(side="left")
+        tk.Button(
+            top, text="清空", font=FONT_HISTORY, bd=0, relief="flat", bg=DISPLAY_BG,
+            fg=SUBTLE_TEXT, activebackground=DISPLAY_BG, activeforeground=TEXT,
+            highlightthickness=0, takefocus=False, cursor="hand2",
+            command=self.app._on_clear_history,
+        ).pack(side="right")
+
+        list_frame = tk.Frame(window, bg=DISPLAY_BG)
+        list_frame.pack(fill="both", expand=True, padx=(10, 0), pady=(0, 10))
+        self.canvas = tk.Canvas(
+            list_frame, bg=DISPLAY_BG, bd=0, highlightthickness=0, width=8
+        )
+        self.canvas.pack(side="left", fill="both", expand=True)
+        scrollbar = tk.Scrollbar(
+            list_frame, orient="vertical", command=self.canvas.yview,
+            bd=0, relief="flat", highlightthickness=0, width=10,
+        )
+        scrollbar.pack(side="right", fill="y")
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+
+        self.items = tk.Frame(self.canvas, bg=DISPLAY_BG)
+        self._items_window = self.canvas.create_window(
+            (0, 0), window=self.items, anchor="nw"
+        )
+        self.items.bind(
+            "<Configure>",
+            lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
+        )
+        self.canvas.bind(
+            "<Configure>",
+            lambda event: self.canvas.itemconfigure(
+                self._items_window, width=event.width
+            ),
+        )
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+
+    def _on_wheel(self, event) -> None:
+        self.canvas.yview_scroll(-int(event.delta / 120), "units")
 
 
 def run() -> None:

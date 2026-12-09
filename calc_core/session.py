@@ -1,32 +1,31 @@
-"""计算器会话：管理算式文本、光标、求值结果与历史记录。
+"""计算器会话：管理可编辑文档、自动计算结果与历史记录。
 
-界面层只调用这里的方法并读取状态；所有算式编辑规则与求值逻辑都在本模块
-及其依赖中，界面层不包含任何计算代码，因此更换界面不会影响计算模块。
+界面层只调用这里的方法并读取状态；文档结构、编辑规则与化简逻辑都在
+calc_core 内部，界面层不包含任何计算代码，因此更换界面不会影响计算模块。
+
+重要约定：会话从不改写用户输入的内容。
+  * 不会把计算结果代入算式；
+  * 不会替换用户刚输入的运算符；
+  * 每次改动后自动计算，结果与错误提示随输入实时更新。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from fractions import Fraction
 
-from .errors import CalcError
-from .formatter import MINUS, format_exact
-from .parser import evaluate_expression
-from .tokenizer import OPERATOR_CHARS, sanitize
+from .ast import Node
+from .document import Document, Row, document_from_expression
+from .errors import CalcError, IncompleteExpressionError
+from .formatter import format_node
+from .simplify import evaluate_expression
 
-#: 算式最大长度，防止异常粘贴
-MAX_EXPRESSION_LENGTH = 500
-#: 单个数字的最大长度
-MAX_NUMBER_LENGTH = 40
 #: 历史记录条数上限
 MAX_HISTORY = 100
-
-_NUMBER_CHARS = frozenset("0123456789.")
 
 
 @dataclass(frozen=True)
 class HistoryEntry:
-    """一条历史记录：算式与它的精确结果。"""
+    """一条历史记录：算式与它的结果文本。"""
 
     expression: str
     result: str
@@ -36,306 +35,139 @@ class CalculatorSession:
     """一次计算会话的全部状态与操作。"""
 
     def __init__(self) -> None:
-        self.expression: str = ""
-        self.caret: int = 0
-        self.selection: tuple[int, int] = (0, 0)
-        self.result: Fraction | None = None
+        self.document = Document()
+        #: 化简后的结果节点：Number 表示有理数，其余为符号表达式
+        self.result: Node | None = None
         self.error: str | None = None
-        self.just_evaluated: bool = False
+        #: empty（空）/ incomplete（还没输完）/ ok（已算出结果）/ error（算式有误）
+        self.status: str = "empty"
         self.history: list[HistoryEntry] = []
+        self.update()
 
-    # ------------------------------------------------------------------ 状态同步
+    # ---------------------------------------------------------------- 编辑与光标
 
-    def sync(
-        self, expression: str, caret: int, selection: tuple[int, int] | None = None
-    ) -> None:
-        """把界面输入框的实际状态同步进来（用户用鼠标或键盘直接编辑后调用）。"""
-        text = sanitize(expression)
-        caret = max(0, min(int(caret), len(text)))
-        if selection is None:
-            selection = (caret, caret)
-        lo, hi = sorted(
-            (
-                max(0, min(int(selection[0]), len(text))),
-                max(0, min(int(selection[1]), len(text))),
-            )
-        )
-        text_changed = text != self.expression
-        moved = caret != self.caret or (lo, hi) != self.selection
-        self.expression = text
-        self.caret = caret
-        self.selection = (lo, hi)
-        if text_changed:
-            self.error = None
-        if text_changed or moved:
-            # 用户动了输入框，说明是在编辑算式，而不是在“=”之后继续计算
-            self.just_evaluated = False
+    def insert_text(self, text: str) -> None:
+        self.document.insert_text(text)
+        self.update()
 
-    # ------------------------------------------------------------------ 编辑操作
+    def insert_fraction(self) -> None:
+        self.document.insert_fraction()
+        self.update()
 
-    def insert(self, text: str) -> None:
-        """在光标处插入内容（按键、按钮、粘贴都走这里）。"""
-        text = sanitize(text)
-        if not text:
-            return
+    def insert_power(self) -> None:
+        self.document.insert_power()
+        self.update()
 
-        if self.just_evaluated:
-            self.just_evaluated = False
-            if text[0] in _NUMBER_CHARS:
-                self._reset_expression()  # “=” 后输入数字：开始新的计算
-            else:
-                self._continue_from_result()  # “=” 后输入运算符：用精确结果继续
+    def insert_sqrt(self) -> None:
+        self.document.insert_sqrt()
+        self.update()
 
-        self._delete_selection()
-        self.error = None
+    def insert_log(self) -> None:
+        self.document.insert_log()
+        self.update()
 
-        if len(text) == 1:
-            if text in OPERATOR_CHARS:
-                if self._apply_operator(text):
-                    self._write(text)
-                return
-            if text == ")":
-                if self._can_close_paren():
-                    self._write(text)
-                return
-            if text == ".":
-                start, end = self._number_span()
-                if start is not None and "." in self.expression[start:end]:
-                    return  # 同一个数里只允许一个小数点
-                if start is None:
-                    text = "0."
+    def insert_log2(self) -> None:
+        self.document.insert_log2()
+        self.update()
 
-        self._write(text)
+    def insert_call(self, name: str) -> None:
+        self.document.insert_call(name)
+        self.update()
 
     def backspace(self) -> None:
-        """删除选区，或删除光标前的一个字符。"""
-        self.just_evaluated = False
-        self.error = None
-        if self._delete_selection():
-            return
-        if self.caret == 0:
-            return
-        self.expression = (
-            self.expression[: self.caret - 1] + self.expression[self.caret :]
-        )
-        self.caret -= 1
-        self.selection = (self.caret, self.caret)
+        self.document.backspace()
+        self.update()
 
     def delete_forward(self) -> None:
-        """删除选区，或删除光标后的一个字符。"""
-        self.just_evaluated = False
-        self.error = None
-        if self._delete_selection():
-            return
-        if self.caret >= len(self.expression):
-            return
-        self.expression = (
-            self.expression[: self.caret] + self.expression[self.caret + 1 :]
-        )
-        self.selection = (self.caret, self.caret)
+        self.document.delete_forward()
+        self.update()
 
     def clear(self) -> None:
-        """全部清除（C）。"""
-        self._reset_expression()
-        self.result = None
-        self.error = None
-        self.just_evaluated = False
+        self.document.clear()
+        self.update()
 
     def clear_entry(self) -> None:
-        """清除当前输入的数字（CE）。"""
-        self.just_evaluated = False
-        self.error = None
-        if self._delete_selection():
-            return
-        start, end = self._number_span()
-        if start is None:
-            return
-        self.expression = self.expression[:start] + self.expression[end:]
-        self.caret = start
-        self.selection = (start, start)
+        self.document.clear_entry()
+        self.update()
 
     def toggle_sign(self) -> None:
-        """切换光标所在数字的正负号（±）。"""
-        self.just_evaluated = False
-        self.error = None
-        self.selection = (self.caret, self.caret)
-        start, end = self._number_span()
-        if start is None:
-            return
-        text = self.expression
-        if start > 0 and text[start - 1] == MINUS:
-            before = text[start - 2] if start >= 2 else ""
-            if before == "" or before in OPERATOR_CHARS or before == "(":
-                # 前面是一元负号：去掉它
-                self.expression = text[: start - 1] + text[start:]
-                self.caret = max(start - 1, self.caret - 1)
-                self.selection = (self.caret, self.caret)
-                return
-        self.expression = text[:start] + MINUS + text[start:]
-        self.caret += 1
-        self.selection = (self.caret, self.caret)
+        self.document.toggle_sign()
+        self.update()
 
-    # ------------------------------------------------------------------ 求值
+    def move(self, direction: str) -> None:
+        """移动光标：left / right / up / down / home / end。"""
+        document = self.document
+        if direction == "left":
+            document.move_left()
+        elif direction == "right":
+            document.move_right()
+        elif direction == "up":
+            document.move_up()
+        elif direction == "down":
+            document.move_down()
+        elif direction == "home":
+            document.move_home()
+        elif direction == "end":
+            document.move_end()
+
+    def set_cursor(self, row: Row, index: int) -> None:
+        self.document.set_cursor(row, index)
+
+    # ---------------------------------------------------------------- 自动计算
+
+    def update(self) -> None:
+        """根据当前文档自动计算结果与错误提示（不修改文档本身）。"""
+        document = self.document
+        if document.is_empty():
+            self._set(None, None, "empty")
+            return
+        if not document.is_complete():
+            self._set(None, None, "incomplete")
+            return
+        try:
+            value = evaluate_expression(document.to_expression())
+        except IncompleteExpressionError:
+            self._set(None, None, "incomplete")
+            return
+        except CalcError as exc:
+            self._set(None, exc.message, "error")
+            return
+        self._set(value, None, "ok")
 
     def evaluate(self) -> bool:
-        """计算当前算式（=）。算式本身保持可编辑，结果以精确有理数保存。"""
-        source = self.expression.strip()
-        if not source:
-            self.error = "请输入算式"
-            self.just_evaluated = False
+        """等号：重新计算，并把当前算式与结果记入历史（不修改文档）。"""
+        self.update()
+        if self.status != "ok":
             return False
-        try:
-            value = evaluate_expression(source)
-        except CalcError as exc:
-            self.error = exc.message
-            self.result = None
-            self.just_evaluated = False
-            return False
-
-        self.error = None
-        self.result = value
-        self.just_evaluated = True
-        entry = HistoryEntry(source, format_exact(value))
+        entry = HistoryEntry(self.document.to_expression(), format_node(self.result))
         if not self.history or self.history[0] != entry:
             self.history.insert(0, entry)
             del self.history[MAX_HISTORY:]
         return True
 
-    def preview(self) -> Fraction | None:
-        """当前算式的即时结果；算式不完整或非法时返回 None。"""
-        if not self.expression.strip():
-            return None
-        try:
-            return evaluate_expression(self.expression)
-        except CalcError:
-            return None
-
     @property
     def result_text(self) -> str:
-        """最近一次“=”得到的精确结果文本。"""
-        return "" if self.result is None else format_exact(self.result)
+        """当前结果的文本形式（可再次解析）。"""
+        return "" if self.result is None else format_node(self.result)
 
-    # ------------------------------------------------------------------ 历史记录
+    # ---------------------------------------------------------------- 历史记录
 
     def load_history(self, index: int) -> None:
-        """把历史记录中的算式放回输入框继续编辑。"""
+        """把历史记录中的算式还原成文档继续编辑。"""
         if not 0 <= index < len(self.history):
             return
-        self.expression = self.history[index].expression
-        self.caret = len(self.expression)
-        self.selection = (self.caret, self.caret)
-        self.error = None
-        self.just_evaluated = False
+        try:
+            self.document = document_from_expression(self.history[index].expression)
+        except CalcError:
+            return
+        self.update()
 
     def clear_history(self) -> None:
         self.history.clear()
 
-    # ------------------------------------------------------------------ 内部工具
+    # ---------------------------------------------------------------- 内部工具
 
-    def _reset_expression(self) -> None:
-        self.expression = ""
-        self.caret = 0
-        self.selection = (0, 0)
-
-    def _continue_from_result(self) -> None:
-        if self.result is None:
-            return
-        text = sanitize(format_exact(self.result))  # 分数里的 "/" 归一化为 "÷"
-        if text.startswith(MINUS):
-            text = f"({text})"
-        self.expression = text
-        self.caret = len(text)
-        self.selection = (self.caret, self.caret)
-
-    def _delete_selection(self) -> bool:
-        lo, hi = self.selection
-        if lo == hi:
-            return False
-        self.expression = self.expression[:lo] + self.expression[hi:]
-        self.caret = lo
-        self.selection = (lo, lo)
-        return True
-
-    def _write(self, text: str) -> None:
-        """在光标处写入，并自动补上隐式乘号（如 2(3+4) -> 2×(3+4)）。"""
-        prev = self.expression[self.caret - 1] if self.caret > 0 else ""
-        prefix = ""
-        if text[0] == "(" and (prev in _NUMBER_CHARS or prev == ")"):
-            prefix = "×"
-        elif text[0] in _NUMBER_CHARS and prev == ")":
-            prefix = "×"
-        chunk = prefix + text
-        if len(self.expression) + len(chunk) > MAX_EXPRESSION_LENGTH:
-            return
-        self.expression = (
-            self.expression[: self.caret] + chunk + self.expression[self.caret :]
-        )
-        self.caret += len(chunk)
-        self.selection = (self.caret, self.caret)
-        self._truncate_overlong_numbers()
-
-    def _truncate_overlong_numbers(self) -> None:
-        """把超过长度上限的数字截断到 MAX_NUMBER_LENGTH 位。
-
-        逐键输入时相当于拒绝第 41 位；粘贴超长数字时保留前 40 位。
-        """
-        text = self.expression
-        index = 0
-        length = len(text)
-        while index < length:
-            if text[index] not in _NUMBER_CHARS:
-                index += 1
-                continue
-            start = index
-            while index < length and text[index] in _NUMBER_CHARS:
-                index += 1
-            if index - start <= MAX_NUMBER_LENGTH:
-                continue
-            keep = start + MAX_NUMBER_LENGTH
-            removed = index - keep
-            if self.caret >= index:
-                self.caret -= removed
-            elif self.caret > keep:
-                self.caret = keep
-            self.expression = text[:keep] + text[index:]
-            self.selection = (self.caret, self.caret)
-            return
-
-    def _number_span(self) -> tuple[int | None, int | None]:
-        """光标所在（或紧邻）的数字的起止位置；没有数字时返回 (None, None)。"""
-        text = self.expression
-        start = self.caret
-        while start > 0 and text[start - 1] in _NUMBER_CHARS:
-            start -= 1
-        end = self.caret
-        while end < len(text) and text[end] in _NUMBER_CHARS:
-            end += 1
-        if start == end:
-            return None, None
-        return start, end
-
-    def _apply_operator(self, op: str) -> bool:
-        """处理运算符输入；返回 True 表示按普通插入处理。"""
-        text = self.expression
-        prev = text[self.caret - 1] if self.caret > 0 else ""
-        if prev == "":
-            return op in ("+", MINUS)  # 开头只允许正负号
-        if prev == "(":
-            return op == MINUS
-        if prev in OPERATOR_CHARS:
-            if op == MINUS and prev in ("×", "÷"):
-                return True  # 允许 5×−3
-            if op == prev == MINUS:
-                return False  # 不叠加两个负号
-            # 其余情况：替换已有运算符
-            self.expression = text[: self.caret - 1] + op + text[self.caret :]
-            self.selection = (self.caret, self.caret)
-            return False
-        return True
-
-    def _can_close_paren(self) -> bool:
-        head = self.expression[: self.caret]
-        if head.count("(") <= head.count(")"):
-            return False
-        prev = head[-1] if head else ""
-        return prev not in ("", "(") and prev not in OPERATOR_CHARS
+    def _set(self, result, error, status: str) -> None:
+        self.result = result
+        self.error = error
+        self.status = status

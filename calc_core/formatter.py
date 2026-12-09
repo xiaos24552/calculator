@@ -1,12 +1,12 @@
-"""结果的文本化：优先给出精确的有理数形式（整数或分数）。"""
+"""结果的文本化：精确的有理数形式，以及可再次解析的结果文本。"""
 
 from __future__ import annotations
 
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from fractions import Fraction
 
-#: 与界面一致的减号
-MINUS = "−"
+from .ast import Binary, Call, Constant, Log, Node, Number, Paren, Power, Unary
+from .tokenizer import MINUS
 
 #: 辅助十进制近似值最多保留的有效数字
 MAX_DECIMAL_DIGITS = 12
@@ -67,3 +67,24 @@ def decimal_info(
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return _with_minus(text, value), False
+
+
+def format_node(node: Node) -> str:
+    """把结果节点写成可再次解析的算式文本（用于历史记录）。"""
+    if isinstance(node, Number):
+        return format_exact(node.value)
+    if isinstance(node, Constant):
+        return node.name
+    if isinstance(node, Unary):
+        return node.op + format_node(node.operand)
+    if isinstance(node, Binary):
+        return f"({format_node(node.left)}{node.op}{format_node(node.right)})"
+    if isinstance(node, Power):
+        return f"({format_node(node.base)})^({format_node(node.exponent)})"
+    if isinstance(node, Log):
+        return f"log({format_node(node.base)};{format_node(node.argument)})"
+    if isinstance(node, Call):
+        return f"{node.name}({format_node(node.argument)})"
+    if isinstance(node, Paren):
+        return f"({format_node(node.inner)})"
+    return "?"
